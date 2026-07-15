@@ -1,0 +1,31 @@
+# Target (Maven build output)
+target/
+*.war
+*.ear
+*.zip
+
+# Database files
+database/*.db
+database/*.sqlite
+
+# Local configuration
+src/main/resources/db.properties
+
+# IDE settings
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+bin/
+
+# OS files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Portable Git
+.git_portable/
+

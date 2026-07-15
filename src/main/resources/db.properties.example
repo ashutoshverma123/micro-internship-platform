@@ -1,0 +1,33 @@
+# ============================================================
+# Database Configuration (Template)
+# Rename this file to db.properties and set your local database credentials
+# ============================================================
+db.driver=com.mysql.cj.jdbc.Driver
+db.url=jdbc:mysql://localhost:3306/micro_internship_db?useSSL=false&serverTimezone=Asia/Kolkata&allowPublicKeyRetrieval=true&characterEncoding=UTF-8
+db.username=root
+db.password=root
+
+# Connection Pool Settings
+db.pool.maxSize=20
+db.pool.minIdle=5
+
+# ============================================================
+# Application Settings
+# ============================================================
+app.name=MicroIntern
+app.url=http://localhost:8080/micro-internship
+app.upload.path=uploads
+app.upload.maxSize=10485760
+
+# Session timeout in minutes
+app.session.timeout=30
+
+# ============================================================
+# Email Settings (Simulated)
+# ============================================================
+mail.enabled=false
+mail.smtp.host=smtp.gmail.com
+mail.smtp.port=587
+mail.smtp.username=
+mail.smtp.password=
+mail.from=noreply@microintern.com

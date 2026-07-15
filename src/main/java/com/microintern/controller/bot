@@ -1,0 +1,263 @@
+package com.example;
+
+import yahoofinance.YahooFinance;
+import yahoofinance.HistoricalQuote;
+import yahoofinance.Stock;
+import yahoofinance.histquotes.Interval;
+
+import org.ta4j.core.*;
+import org.ta4j.core.indicators.*;
+import org.ta4j.core.indicators.helpers.*;
+import org.ta4j.core.num.DecimalNum;
+
+import smile.classification.RandomForest;
+import smile.data.DataFrame;
+import smile.data.type.DataTypes;
+import smile.data.vector.DoubleVector;
+import smile.data.vector.IntVector;
+
+import java.time.ZonedDateTime;
+import java.time.ZoneId;
+import java.util.*;
+import java.util.stream.Collectors;
+
+public class TradingBot {
+
+    private static final int LOOKAHEAD = 5;          // predict if price rises in 5 days
+    private static final int TRAIN_YEARS = 2;         // 2 years of history
+    private static final double BUY_THRESHOLD = 0.60;
+    private static final double SELL_THRESHOLD = 0.40;
+
+    public static void main(String[] args) throws Exception {
+        // 1. User input – change this to any stock or crypto (e.g. "BTC-USD", "AAPL")
+        String ticker = "BTC-USD";
+        System.out.println("🤖 Trading Bot for: " + ticker);
+
+        // 2. Fetch historical quotes
+        List<HistoricalQuote> quotes = fetchHistoricalData(ticker, TRAIN_YEARS);
+        if (quotes.size() < 100) {
+            System.err.println("Not enough data. Exiting.");
+            return;
+        }
+        System.out.println("Fetched " + quotes.size() + " daily bars.");
+
+        // 3. Build TA4J BarSeries
+        BarSeries series = buildBarSeries(quotes, ticker);
+
+        // 4. Compute technical indicators and build feature matrix
+        FeatureData featureData = buildFeatureMatrix(series);
+        double[][] X = featureData.features;
+        int[] y = featureData.targets;
+
+        // 5. Split into train / test (time‑aware – last 20% for test)
+        int splitIdx = (int) (X.length * 0.8);
+        double[][] X_train = Arrays.copyOfRange(X, 0, splitIdx);
+        double[][] X_test = Arrays.copyOfRange(X, splitIdx, X.length);
+        int[] y_train = Arrays.copyOfRange(y, 0, splitIdx);
+        int[] y_test = Arrays.copyOfRange(y, splitIdx, y.length);
+
+        System.out.println("Training samples: " + X_train.length);
+        System.out.println("Test samples: " + X_test.length);
+
+        // 6. Train Random Forest using Smile
+        RandomForest model = RandomForest.fit(
+                DataFrame.of(X_train, featureData.featureNames),
+                IntVector.of("target", y_train)
+        );
+
+        // 7. Evaluate on test set
+        int correct = 0;
+        for (int i = 0; i < X_test.length; i++) {
+            int pred = model.predict(X_test[i]);
+            if (pred == y_test[i]) correct++;
+        }
+        double accuracy = (double) correct / X_test.length;
+        System.out.printf("📊 Test Accuracy: %.1f%%\n", accuracy * 100);
+
+        // 8. Predict for the LAST day (the most recent data point)
+        double[] latest = X[X.length - 1];
+        int prediction = model.predict(latest);
+        double[] probs = model.predict(latest, new double[model.classes()]); // probability array
+
+        double probUp = probs[1]; // probability of class 1 (price goes up)
+        String signal;
+        String explanation;
+
+        if (probUp >= BUY_THRESHOLD) {
+            signal = "BUY 🟢";
+            explanation = String.format("We predict an upward move with %.0f%% confidence.", probUp * 100);
+        } else if (probUp <= SELL_THRESHOLD) {
+            signal = "SELL 🔴";
+            explanation = String.format("We predict a downward move with %.0f%% confidence.", (1 - probUp) * 100);
+        } else {
+            signal = "HOLD ⚪";
+            explanation = String.format("Probability of upward move is %.0f%% – not decisive.", probUp * 100);
+        }
+
+        // 9. Risk management (simple)
+        double lastClose = series.getLastBar().getClosePrice().doubleValue();
+        double stopLoss = lastClose * 0.98;
+        double takeProfit = lastClose * 1.04;
+
+        // 10. Feature importance (top 3)
+        double[] importance = model.importance();
+        List<Integer> sortedIdx = new ArrayList<>();
+        for (int i = 0; i < importance.length; i++) sortedIdx.add(i);
+        sortedIdx.sort((a, b) -> Double.compare(importance[b], importance[a]));
+
+        StringBuilder featExp = new StringBuilder("\nTop influential factors:\n");
+        for (int i = 0; i < Math.min(3, sortedIdx.size()); i++) {
+            int idx = sortedIdx.get(i);
+            featExp.append("  - ")
+                   .append(featureData.featureNames[idx])
+                   .append(": ")
+                   .append(String.format("%.1f", importance[idx] * 100))
+                   .append("% importance\n");
+        }
+
+        // 11. Print results
+        System.out.println("\n========== SIGNAL ==========");
+        System.out.println("Ticker: " + ticker);
+        System.out.println("Signal  : " + signal);
+        System.out.println("Prob. Up: " + String.format("%.0f%%", probUp * 100));
+        System.out.println("Last Price: $" + String.format("%.2f", lastClose));
+        System.out.println("\n🧠 Explanation:");
+        System.out.println(explanation);
+        System.out.println(featExp.toString());
+        System.out.println("🛡️ Risk Management:");
+        System.out.println("  Stop‑Loss  : $" + String.format("%.2f", stopLoss) + " (-2%)");
+        System.out.println("  Take‑Profit: $" + String.format("%.2f", takeProfit) + " (+4%)");
+        System.out.println("\n⚠️ DISCLAIMER: This is for educational purposes only. Never invest money you cannot afford to lose.");
+    }
+
+    // ---------- Helper Methods ----------
+
+    private static List<HistoricalQuote> fetchHistoricalData(String ticker, int years) throws Exception {
+        Stock stock = YahooFinance.get(ticker);
+        if (stock == null) throw new RuntimeException("Invalid ticker: " + ticker);
+
+        Calendar from = Calendar.getInstance();
+        from.add(Calendar.YEAR, -years);
+        Calendar to = Calendar.getInstance();
+
+        return stock.getHistory(from, to, Interval.DAILY);
+    }
+
+    private static BarSeries buildBarSeries(List<HistoricalQuote> quotes, String ticker) {
+        // Sort quotes chronologically (oldest first)
+        quotes.sort(Comparator.comparing(q -> q.getDate().getTime()));
+
+        BaseBarSeriesBuilder builder = new BaseBarSeriesBuilder();
+        builder.withName(ticker);
+
+        List<Bar> bars = new ArrayList<>();
+        for (HistoricalQuote q : quotes) {
+            ZonedDateTime zdt = ZonedDateTime.ofInstant(
+                    q.getDate().toInstant(),
+                    ZoneId.systemDefault()
+            );
+            Bar bar = new BaseBar(
+                    zdt,
+                    DecimalNum.valueOf(q.getOpen().doubleValue()),
+                    DecimalNum.valueOf(q.getHigh().doubleValue()),
+                    DecimalNum.valueOf(q.getLow().doubleValue()),
+                    DecimalNum.valueOf(q.getClose().doubleValue()),
+                    DecimalNum.valueOf(q.getVolume().doubleValue())
+            );
+            bars.add(bar);
+        }
+        return builder.withBars(bars).build();
+    }
+
+    private static FeatureData buildFeatureMatrix(BarSeries series) {
+        int n = series.getBarCount();
+        // We will create features for each day, but we need at least 20 days for indicators
+        // and we must shift target by LOOKAHEAD days, so we stop at n - LOOKAHEAD - 1
+
+        // 1. Define indicators
+        ClosePriceIndicator close = new ClosePriceIndicator(series);
+        VolumeIndicator volume = new VolumeIndicator(series);
+        SMAIndicator sma20 = new SMAIndicator(close, 20);
+        SMAIndicator sma50 = new SMAIndicator(close, 50);
+        RSIIndicator rsi = new RSIIndicator(close, 14);
+        MACDIndicator macd = new MACDIndicator(close, 12, 26);
+        // Bollinger bands – we use the middle band (SMA 20) already, and add volatility
+        StandardDeviationIndicator stdDev = new StandardDeviationIndicator(close, 20);
+
+        List<String> featureNames = new ArrayList<>();
+        List<double[]> featureRows = new ArrayList<>();
+        List<Integer> targetLabels = new ArrayList<>();
+
+        // We need lookahead days for target, so we only go up to n - LOOKAHEAD - 1
+        for (int i = 50; i < n - LOOKAHEAD; i++) { // start at 50 so all indicators have values
+            // Collect features
+            double closeVal = close.getValue(i).doubleValue();
+            double volVal = volume.getValue(i).doubleValue();
+            double sma20Val = sma20.getValue(i).doubleValue();
+            double sma50Val = sma50.getValue(i).doubleValue();
+            double rsiVal = rsi.getValue(i).doubleValue();
+            double macdVal = macd.getValue(i).doubleValue();
+            double stdDevVal = stdDev.getValue(i).doubleValue();
+
+            // Add lagged close prices (1,2,3,5 days ago)
+            double lag1 = (i-1 >= 0) ? close.getValue(i-1).doubleValue() : 0;
+            double lag2 = (i-2 >= 0) ? close.getValue(i-2).doubleValue() : 0;
+            double lag3 = (i-3 >= 0) ? close.getValue(i-3).doubleValue() : 0;
+            double lag5 = (i-5 >= 0) ? close.getValue(i-5).doubleValue() : 0;
+
+            // Add volume lag
+            double volLag1 = (i-1 >= 0) ? volume.getValue(i-1).doubleValue() : 0;
+
+            // Build feature vector
+            double[] row = new double[]{
+                    closeVal, volVal, sma20Val, sma50Val, rsiVal, macdVal,
+                    stdDevVal, lag1, lag2, lag3, lag5, volLag1
+            };
+
+            // Target: is close price higher after LOOKAHEAD days?
+            double futureClose = close.getValue(i + LOOKAHEAD).doubleValue();
+            int target = (futureClose > closeVal) ? 1 : 0;
+
+            featureRows.add(row);
+            targetLabels.add(target);
+        }
+
+        // Convert to arrays
+        int rows = featureRows.size();
+        double[][] features = new double[rows][];
+        int[] targets = new int[rows];
+        for (int i = 0; i < rows; i++) {
+            features[i] = featureRows.get(i);
+            targets[i] = targetLabels.get(i);
+        }
+
+        // Feature names (for explanation)
+        featureNames.add("Close");
+        featureNames.add("Volume");
+        featureNames.add("SMA20");
+        featureNames.add("SMA50");
+        featureNames.add("RSI");
+        featureNames.add("MACD");
+        featureNames.add("Volatility");
+        featureNames.add("CloseLag1");
+        featureNames.add("CloseLag2");
+        featureNames.add("CloseLag3");
+        featureNames.add("CloseLag5");
+        featureNames.add("VolumeLag1");
+
+        return new FeatureData(features, targets, featureNames.toArray(new String[0]));
+    }
+
+    // Helper class to hold feature data
+    static class FeatureData {
+        double[][] features;
+        int[] targets;
+        String[] featureNames;
+
+        FeatureData(double[][] features, int[] targets, String[] featureNames) {
+            this.features = features;
+            this.targets = targets;
+            this.featureNames = featureNames;
+        }
+    }
+}
